@@ -4,35 +4,21 @@
 import PackageDescription
 
 let package = Package(
-    name: "ProcessCommand",
+    name: "ProcessGit",
     platforms: [.macOS(.v14)],
     products: [
-        // Products define the executables and libraries a package produces, making them visible to other packages.
         .library(
-            name: "ProcessCommand",
-            targets: ["ProcessCommand"]
+            name: "ProcessGit",
+            targets: ["ProcessGit"]
         )
     ],
     targets: [
-        // Targets are the basic building blocks of a package, defining a module or a test suite.
-        // Targets can depend on other targets in this package and products from dependencies.
         .target(
-            name: "ProcessCommand"
+            name: "ProcessGit"
         ),
         .testTarget(
-            name: "ProcessCommandTests",
-            dependencies: ["ProcessCommand"]
+            name: "ProcessGitTests",
+            dependencies: ["ProcessGit"]
         )
     ]
 )
-/*
- for target in package.targets {
-   var settings = target.swiftSettings ?? []
-   settings.append(contentsOf: [
-     .defaultIsolation(MainActor.self),
-     .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
-     .enableUpcomingFeature("InferIsolatedConformances")
-   ])
-   target.swiftSettings = settings
- }
- */

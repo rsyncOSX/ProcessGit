@@ -153,6 +153,151 @@ struct ProcessGitTests {
         try await expectProcessTreeTerminated(fixture)
     }
 
+    @Test("Does not leak the caller's file descriptors to the command")
+    func doesNotLeakFileDescriptors() async throws {
+        let original = open("/etc/hosts", O_RDONLY)
+        try #require(original >= 0)
+        defer { close(original) }
+        // Use a high descriptor so the probe itself cannot reuse the number.
+        let descriptor = fcntl(original, F_DUPFD, 64)
+        try #require(descriptor >= 64)
+        defer { close(descriptor) }
+
+        let result = try await ProcessGit(
+            command: "/bin/test",
+            arguments: ["-e", "/dev/fd/\(descriptor)"]
+        ).run(timeout: .seconds(5))
+
+        #expect(result.exitCode == 1, "descriptor \(descriptor) was inherited")
+    }
+
+    @Test("Connects standard input to /dev/null")
+    func standardInputIsDevNull() async throws {
+        let result = try await ProcessGit(
+            command: "/bin/sh",
+            arguments: ["-c", "[ /dev/fd/0 -ef /dev/null ] && printf yes"]
+        ).run(timeout: .seconds(5))
+
+        #expect(String(decoding: result.standardOutput, as: UTF8.self) == "yes")
+    }
+
+    @Test("A long-running command does not delay concurrent short commands")
+    func concurrentCommandsDoNotSharePipes() async throws {
+        let slow = Task {
+            try await ProcessGit(command: "/bin/sleep", arguments: ["3"]).run()
+        }
+        defer { slow.cancel() }
+
+        let durations = try await withThrowingTaskGroup(of: Duration.self) { group in
+            for _ in 0..<40 {
+                group.addTask {
+                    try await measure {
+                        _ = try await ProcessGit(command: "/usr/bin/true").run()
+                    }
+                }
+            }
+            return try await group.reduce(into: []) { $0.append($1) }
+        }
+
+        #expect(durations.allSatisfy { $0 < .seconds(1) })
+    }
+
+    @Test("Timeouts fire on time with many concurrent commands")
+    func concurrentTimeoutsFireOnTime() async throws {
+        let elapsed = try await measure {
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<(ProcessInfo.processInfo.activeProcessorCount * 2) {
+                    group.addTask {
+                        _ = try? await ProcessGit(command: "/bin/sleep", arguments: ["5"])
+                            .run(timeout: .milliseconds(300))
+                    }
+                }
+            }
+        }
+
+        #expect(elapsed < .seconds(2))
+    }
+
+    @Test("Timeout returns when a detached process keeps the output pipe open")
+    func timeoutIgnoresDetachedPipeHolder() async throws {
+        let process = ProcessGit(
+            command: "/bin/sh",
+            arguments: [
+                "-c",
+                "/usr/bin/perl -e 'use POSIX; setsid(); sleep 5' & exit 0",
+            ]
+        )
+
+        let elapsed = try await measure {
+            await #expect(throws: ProcessGitError.timedOut(.milliseconds(300))) {
+                try await process.run(timeout: .milliseconds(300))
+            }
+        }
+
+        #expect(elapsed < .seconds(2))
+    }
+
+    @Test("Escalates to SIGKILL when the command ignores SIGTERM")
+    func escalatesToKill() async throws {
+        let directory = try makeTemporaryDirectory(prefix: "ProcessGitKill-")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pidFile = directory.appendingPathComponent("pid")
+
+        await #expect(throws: ProcessGitError.timedOut(.milliseconds(300))) {
+            try await ProcessGit(
+                command: "/usr/bin/perl",
+                arguments: [
+                    "-e",
+                    "$SIG{TERM} = 'IGNORE'; open(my $f, '>', $ARGV[0]); print $f $$; close $f; sleep 30",
+                    pidFile.path,
+                ]
+            ).run(timeout: .milliseconds(300))
+        }
+
+        let processID = try processID(in: pidFile)
+        try await waitUntil(timeout: .seconds(2)) { !processExists(processID) }
+    }
+
+    @Test("Resolves a bare command name through PATH")
+    func resolvesCommandThroughPath() async throws {
+        let process = ProcessGit(
+            command: "printf",
+            arguments: ["found"],
+            environment: ["PATH": "/nonexistent:/usr/bin"]
+        )
+
+        #expect(process.executableURL.path == "/usr/bin/printf")
+        let result = try await process.run(timeout: .seconds(5))
+        #expect(String(decoding: result.standardOutput, as: UTF8.self) == "found")
+    }
+
+    @Test("Reports a command name that is not on PATH")
+    func reportsMissingCommand() async {
+        await #expect(throws: ProcessGitError.executableNotFound) {
+            try await ProcessGit(
+                command: "process-git-no-such-command",
+                environment: ["PATH": "/usr/bin:/bin"]
+            ).run()
+        }
+        await #expect(throws: ProcessGitError.executableNotFound) {
+            try await ProcessGit(command: "").run()
+        }
+    }
+
+    @Test("Rejects a directory as the executable")
+    func rejectsDirectoryExecutable() async {
+        await #expect(throws: ProcessGitError.invalidExecutablePath("/bin")) {
+            try await ProcessGit(command: "/bin").run()
+        }
+    }
+
+    @Test("Rejects arguments containing a NUL byte")
+    func rejectsNULArgument() async {
+        await #expect(throws: ProcessGitError.self) {
+            try await ProcessGit(command: "/bin/echo", arguments: ["a\0b"]).run()
+        }
+    }
+
     private struct ProcessTreeFixture {
         let directory: URL
         let script: URL
@@ -228,6 +373,15 @@ struct ProcessGitTests {
 
     private func processExists(_ processID: pid_t) -> Bool {
         kill(processID, 0) == 0 || errno == EPERM
+    }
+
+    private func measure(
+        _ operation: () async throws -> Void
+    ) async rethrows -> Duration {
+        let clock = ContinuousClock()
+        let start = clock.now
+        try await operation()
+        return start.duration(to: clock.now)
     }
 
     private func waitUntil(
